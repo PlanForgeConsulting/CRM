@@ -65,6 +65,235 @@ function getLimits(year) {
 
 
 // ═══════════════════════════════════════════════════════════════════
+//  NONDISCRIMINATION TESTING
+//  Same census model and coverage / cross-test as the advisor panel
+//  (PlanForge_Advisor_Panel_V3_MASTER.html: generateSyntheticCensus,
+//  computeAdjEAR, runRatioPercentageTest, runAverageBenefitTest,
+//  runCrossTest, testIllustratedPlan). Keep the two in step.
+// ═══════════════════════════════════════════════════════════════════
+
+const XT_INTEREST_RATE = 0.085;
+const XT_NRA = 65;
+const UP1984_MONTHLY_ANNUITY_FACTORS = {
+  65: 7.9486, 66: 7.7637, 67: 7.5772, 68: 7.3889, 69: 7.1978,
+  70: 7.0029, 71: 6.8044, 72: 6.6027, 73: 6.3981, 74: 6.1919,
+  75: 5.9847, 76: 5.7773, 77: 5.5706, 78: 5.3659, 79: 5.1616,
+  80: 4.9587, 81: 4.7580, 82: 4.5606, 83: 4.3664, 84: 4.1748,
+  85: 3.9849, 86: 3.7971, 87: 3.6118, 88: 3.4294, 89: 3.2502,
+  90: 3.0747, 91: 2.9034, 92: 2.7369, 93: 2.5760, 94: 2.4194,
+  95: 2.2673, 96: 2.1202, 97: 1.9785, 98: 1.8429, 99: 1.7121,
+  100: 1.5862
+};
+const PERMITTED_DISPARITY_ADJ = 0.65;
+// Larger synthetic censuses are reported as not tested rather than built.
+const MAX_TESTED_PARTICIPANTS = 50000;
+
+function getAnnuityFactor(age) {
+  if (age < 65) return UP1984_MONTHLY_ANNUITY_FACTORS[65];
+  if (age > 100) return UP1984_MONTHLY_ANNUITY_FACTORS[100];
+  return UP1984_MONTHLY_ANNUITY_FACTORS[age];
+}
+
+function computeAdjEAR(allocDollars, comp, age) {
+  if (comp <= 0 || allocDollars <= 0) return 0;
+  const yearsToNRA = Math.max(0, XT_NRA - age);
+  const valAtRet = allocDollars * Math.pow(1 + XT_INTEREST_RATE, yearsToNRA);
+  const annuityFactor = getAnnuityFactor(Math.max(age, 65));
+  const annuity = valAtRet / annuityFactor;
+  const ear = (annuity / comp) * 100;
+  return Math.min(2 * ear, ear + PERMITTED_DISPARITY_ADJ);
+}
+
+function generateSyntheticCensus(nhceCount, avgPay, avgAge, payLow, payHigh, hceNonOwnerCount, hceAvgPay, hceAvgAge) {
+  let seed = (nhceCount * 7919 + Math.round(avgPay) * 31 + Math.round(avgAge) * 127 +
+    (hceNonOwnerCount||0) * 251 + Math.round(hceAvgPay||0) * 13 + Math.round(hceAvgAge||0) * 53) >>> 0;
+  function seededRandom() {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return (seed >>> 0) / 4294967296;
+  }
+
+  const employees = [];
+
+  if (nhceCount > 0 && avgPay > 0) {
+    const low = payLow || Math.round(avgPay * 0.6);
+    const high = payHigh || Math.round(avgPay * 1.8);
+    const mid75 = Math.round(low + (high - low) * 0.75);
+    const payBuckets = [low, avgPay, mid75, high];
+    const ageSpread = Math.max(5, Math.round((high - low) / avgPay * 8));
+    const ageBuckets = [
+      Math.max(21, avgAge - ageSpread),
+      avgAge,
+      Math.round(avgAge + ageSpread * 0.3),
+      Math.min(64, avgAge + ageSpread)
+    ];
+
+    const quartileSize = Math.floor(nhceCount / 4);
+    const remainder = nhceCount - (quartileSize * 4);
+
+    for (let q = 0; q < 4; q++) {
+      const count = quartileSize + (q < remainder ? 1 : 0);
+      for (let j = 0; j < count; j++) {
+        const payJitter = (seededRandom() - 0.5) * (payBuckets[q] * 0.05);
+        const ageJitter = Math.round((seededRandom() - 0.5) * 3);
+        employees.push({
+          name: `NHCE-Q${q+1}-${j+1}`,
+          age: Math.max(21, Math.min(64, ageBuckets[q] + ageJitter)),
+          pay: Math.round(Math.max(15000, payBuckets[q] + payJitter)),
+          type: 'NHCE',
+          synthetic: true
+        });
+      }
+    }
+  }
+
+  if (hceNonOwnerCount > 0 && hceAvgPay > 0) {
+    for (let i = 0; i < hceNonOwnerCount; i++) {
+      const ageJitter = Math.round((seededRandom() - 0.5) * 4);
+      const payJitter = (seededRandom() - 0.5) * (hceAvgPay * 0.08);
+      employees.push({
+        name: `HCE-${i+1}`,
+        age: Math.max(25, Math.min(64, (hceAvgAge || 45) + ageJitter)),
+        pay: Math.round(Math.max(hceAvgPay * 0.9, hceAvgPay + payJitter)),
+        type: 'HCE',
+        synthetic: true
+      });
+    }
+  }
+
+  return employees;
+}
+
+function runRatioPercentageTest(rateGroup, census) {
+  const totalHCEs = census.owners.length + census.nonOwnerHces.length;
+  const totalNHCEs = census.eligibleNhces.length;
+
+  if (totalHCEs === 0 || totalNHCEs === 0) return { passes: true, ratio: 1.0, hcePct: 100, nhcePct: 100 };
+
+  const hcesInGroup = rateGroup.filter(p => p.type === 'HCE' || p.isOwner).length;
+  const nhcesInGroup = rateGroup.filter(p => p.type === 'NHCE' && !p.excluded).length;
+  const hcePct = (hcesInGroup / totalHCEs) * 100;
+  const nhcePct = totalNHCEs > 0 ? (nhcesInGroup / totalNHCEs) * 100 : 0;
+  const ratio = hcePct > 0 ? nhcePct / hcePct : (nhcePct > 0 ? Infinity : 1.0);
+
+  return { passes: ratio >= 0.70, ratio, hcePct, nhcePct };
+}
+
+function runAverageBenefitTest(allParticipants) {
+  const hces = allParticipants.filter(p => p.type === 'HCE' || p.isOwner);
+  const nhces = allParticipants.filter(p => p.type === 'NHCE' && !p.excluded);
+
+  if (hces.length === 0 || nhces.length === 0) return { passes: true, ratio: 1.0 };
+
+  const avgHceRate = hces.reduce((s, p) => s + (p.allocRate || 0), 0) / hces.length;
+  const avgNhceRate = nhces.reduce((s, p) => s + (p.allocRate || 0), 0) / nhces.length;
+  const ratio = avgHceRate > 0 ? avgNhceRate / avgHceRate : 1.0;
+
+  return { passes: ratio >= 0.70, ratio };
+}
+
+const isAmount = (n) => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+
+/**
+ * Census for the design the illustration prints: the owners it lists and the
+ * NHCE headcount and average pay it uses, with the panel's synthetic spread.
+ * Returns null when the input cannot be modelled.
+ */
+function buildIllustrationCensus(input, D) {
+  const nhceAvgAge = input.nhceAvgAge || 38;
+  const nhcePayLow = input.nhcePayLow || 0;
+  const nhcePayHigh = input.nhcePayHigh || 0;
+  const hceAvgPay = input.hceAvgPay || 0;
+  const hceAvgAge = input.hceAvgAge || 45;
+  // The generator has no allocation for non-owner HCEs, so it cannot test a census with them.
+  if (input.hceNonOwnerCount) return null;
+  if (![nhceAvgAge, nhcePayLow, nhcePayHigh, hceAvgPay, hceAvgAge, D.nhceAvgPay].every(isAmount)) return null;
+  if (!Number.isInteger(D.nhceCount) || D.nhceCount < 0) return null;
+  if (D.nhceCount + 1 + D.additionalOwners.length > MAX_TESTED_PARTICIPANTS) return null;
+
+  const owners = [
+    { name: D.owner, age: D.ownerAge, pay: D.ownerComp, type: 'HCE', isOwner: true, isPrimaryOwner: true },
+    ...D.additionalOwners.map(ao => ({ name: ao.name, age: ao.age, pay: ao.comp, type: 'HCE', isOwner: true })),
+  ];
+  const nhces = generateSyntheticCensus(
+    D.nhceCount, D.nhceAvgPay, nhceAvgAge, nhcePayLow, nhcePayHigh, 0, hceAvgPay, hceAvgAge
+  ).map(e => ({ ...e, excluded: false }));
+
+  return { owners, eligibleNhces: nhces, nonOwnerHces: [] };
+}
+
+/**
+ * Nondiscrimination verdict for one printed plan: exact owner dollars in census
+ * order and a uniform NHCE rate. 'pass' requires the coverage / cross-test, the
+ * gateway minimum, and every allocation within §415(c) and pay.
+ */
+function testIllustratedPlan(census, limits, ownerAllocs, nhceRate) {
+  const untested = { status: 'untested' };
+  if (!census || !limits || !isAmount(limits.additions415c)) return untested;
+  if (!Array.isArray(ownerAllocs) || ownerAllocs.length !== census.owners.length) return untested;
+  if (!ownerAllocs.every(isAmount) || !isAmount(nhceRate)) return untested;
+
+  const participants = [];
+  census.owners.forEach((owner, i) => {
+    const alloc = ownerAllocs[i];
+    participants.push({
+      ...owner,
+      allocRate: owner.pay > 0 ? (alloc / owner.pay) * 100 : 0,
+      allocation: alloc,
+      ebar: computeAdjEAR(alloc, owner.pay, owner.age),
+    });
+  });
+  for (const ee of census.eligibleNhces) {
+    const alloc = Math.round(ee.pay * nhceRate / 100);
+    participants.push({ ...ee, allocRate: nhceRate, allocation: alloc, ebar: computeAdjEAR(alloc, ee.pay, ee.age) });
+  }
+  const evaluable = participants.every(p =>
+    typeof p.pay === 'number' && Number.isFinite(p.pay) &&
+    typeof p.age === 'number' && Number.isFinite(p.age) &&
+    Number.isFinite(p.allocRate) && Number.isFinite(p.ebar));
+  if (!evaluable) return untested;
+
+  const hces = participants.filter(p => p.type === 'HCE' || p.isOwner);
+  const abTest = runAverageBenefitTest(participants);
+  let crossTestPass = true;
+  for (const hce of hces) {
+    const rateGroup = participants.filter(p => p.ebar >= hce.ebar - 0.001);
+    if (!(runRatioPercentageTest(rateGroup, census).passes || abTest.passes)) crossTestPass = false;
+  }
+
+  const within415 = participants.every(p => p.allocation <= Math.min(limits.additions415c, Math.max(0, p.pay)));
+  const nhceRates = participants.filter(p => p.type === 'NHCE' && !p.excluded).map(p => p.allocRate);
+  const gatewayMin = Math.min(5, Math.max(0, ...hces.map(p => p.allocRate)) / 3);
+  const passesGateway = nhceRates.every(r => r >= gatewayMin - 0.001);
+
+  return {
+    status: (crossTestPass && within415 && passesGateway) ? 'pass' : 'fail',
+    crossTestPass, within415, passesGateway,
+  };
+}
+
+/**
+ * Tests both printed plans. Overall 'fail' if either fails, else 'untested'
+ * if either could not be tested, else 'pass'.
+ */
+function assessNondiscrimination(input, D) {
+  const census = buildIllustrationCensus(input, D);
+  const sum = (arr) => arr.reduce((s, a) => s + a, 0);
+  const stdAllocs = [D.stdOwnerAlloc, ...D.stdAdditionalAllocs];
+  const optAllocs = [D.optOwnerAlloc, ...D.optAdditionalAllocs];
+  // Test only the dollars the PDF prints as the owners' retained share.
+  const standard = sum(stdAllocs) === D.stdOwnersRetained
+    ? testIllustratedPlan(census, D.limits, stdAllocs, D.stdRate)
+    : { status: 'untested' };
+  const optimized = sum(optAllocs) === D.optOwnersRetained
+    ? testIllustratedPlan(census, D.limits, optAllocs, D.optNhceRate)
+    : { status: 'untested' };
+  const statuses = [standard.status, optimized.status];
+  const status = statuses.includes('fail') ? 'fail' : statuses.includes('untested') ? 'untested' : 'pass';
+  return { status, standard, optimized };
+}
+
+
+// ═══════════════════════════════════════════════════════════════════
 //  COMPUTATION ENGINE — generates all plan figures from input data
 // ═══════════════════════════════════════════════════════════════════
 
@@ -213,7 +442,7 @@ function computePlanData(input) {
 
   const optFee = Math.round(optSavings * FEE_PCT);
 
-  return {
+  const D = {
     // Input passthrough
     company: input.bizName || input.company || 'Client',
     year: String(year),
@@ -223,6 +452,7 @@ function computePlanData(input) {
     ownerComp,
     eligible,
     nhceCount,
+    nhceAvgPay,
     taxRate,
     forfeitures,
     additionalOwners,
@@ -233,12 +463,12 @@ function computePlanData(input) {
     nhceTotalComp,
 
     // Standard
-    stdRate, stdTotalPS, stdOwnerAlloc, stdOwnersRetained, stdEmpPS,
+    stdRate, stdTotalPS, stdOwnerAlloc, stdAdditionalAllocs, stdOwnersRetained, stdEmpPS,
     stdTaxSavings, stdSecureCredits: secureCredits, stdTotalTaxSavings,
     stdNetCost,
 
     // Optimized
-    optNhceRate, optOwnerAlloc, optOwnerRate, optOwnersRetained, optEmpPS,
+    optNhceRate, optOwnerAlloc, optAdditionalAllocs, optOwnerRate, optOwnersRetained, optEmpPS,
     optTotalPS, optTaxSavings, optSecureCredits: secureCredits, optTotalTaxSavings,
     optNetCost,
 
@@ -257,6 +487,8 @@ function computePlanData(input) {
     // Limits
     limits,
   };
+  D.nondiscrimination = assessNondiscrimination(input, D);
+  return D;
 }
 
 
@@ -491,15 +723,40 @@ function generate(input, outputPath) {
 
     // ── IRS COMPLIANCE BADGE ──
     const compY = bannerY + bannerH + 10;
-    rr(M, compY, CW * 0.60, 26, 4, { fill: C.greenBg });
-    const circX = M + 16, circY = compY + 13;
-    doc.circle(circX, circY, 8).fill(C.green);
-    doc.save();
-    doc.lineWidth(1.8).lineCap('round').lineJoin('round');
-    doc.moveTo(circX - 3.5, circY).lineTo(circX - 0.5, circY + 3).lineTo(circX + 4, circY - 3).stroke(C.white);
-    doc.restore();
-    doc.font('Lato-Bold').fontSize(9.5).fillColor(C.green);
-    doc.text('Both plans pass all IRS nondiscrimination requirements.', M + 30, compY + 7, { lineBreak: false });
+    const nd = D.nondiscrimination;
+    if (nd.status === 'pass') {
+      rr(M, compY, CW * 0.60, 26, 4, { fill: C.greenBg });
+      const circX = M + 16, circY = compY + 13;
+      doc.circle(circX, circY, 8).fill(C.green);
+      doc.save();
+      doc.lineWidth(1.8).lineCap('round').lineJoin('round');
+      doc.moveTo(circX - 3.5, circY).lineTo(circX - 0.5, circY + 3).lineTo(circX + 4, circY - 3).stroke(C.white);
+      doc.restore();
+      doc.font('Lato-Bold').fontSize(9.5).fillColor(C.green);
+      doc.text('Both plans pass all IRS nondiscrimination requirements.', M + 30, compY + 7, { lineBreak: false });
+    } else {
+      let headline, advice, color, bg;
+      if (nd.status === 'fail') {
+        const failing = [nd.standard.status === 'fail' ? 'Standard' : null, nd.optimized.status === 'fail' ? 'Optimized' : null].filter(Boolean);
+        headline = failing.length > 1
+          ? 'The Standard and Optimized designs as illustrated do not pass IRS nondiscrimination testing (coverage and cross-test).'
+          : `The ${failing[0]} design as illustrated does not pass IRS nondiscrimination testing (coverage and cross-test).`;
+        advice = 'Do not adopt these contribution amounts without a revised design that passes.';
+        color = C.red;
+        bg = '#FDECEA';
+      } else {
+        headline = 'This design was not tested for IRS nondiscrimination requirements (coverage and cross-test).';
+        advice = 'Do not adopt these contribution amounts until testing confirms the design passes.';
+        color = C.gold;
+        bg = C.goldBg;
+      }
+      rr(M, compY, CW, 28, 4, { fill: bg });
+      doc.rect(M, compY, 4, 28).fill(color);
+      doc.font('Lato-Bold').fontSize(8.5).fillColor(color);
+      doc.text(headline, M + 12, compY + 5, { lineBreak: false });
+      doc.font('Lato').fontSize(7.5).fillColor(color);
+      doc.text(advice, M + 12, compY + 16, { lineBreak: false });
+    }
 
     // ── TYPICAL STRATEGY EXPLAINER ──
     const noteY = compY + 34;
@@ -760,6 +1017,7 @@ function generate(input, outputPath) {
       console.log(`    Total PS: ${fmt(D.optTotalPS)} | Owners: ${fmt(D.optOwnersRetained)}`);
       console.log(`    Tax Savings: ${fmt(D.optTotalTaxSavings)} | Net: ${fmt(D.optNetCost)}`);
       console.log(`\n  Savings vs Typical: Std ${fmt(D.stdSavings)} | Opt ${fmt(D.optSavings)}`);
+      console.log(`  Nondiscrimination: ${D.nondiscrimination.status.toUpperCase()} (Std ${D.nondiscrimination.standard.status}, Opt ${D.nondiscrimination.optimized.status})`);
       resolve(outputPath);
     });
     stream.on('error', reject);
@@ -801,4 +1059,4 @@ if (require.main === module) {
 
 
 // ── Module Export ──────────────────────────────────────────────────
-module.exports = { generate, computePlanData };
+module.exports = { generate, computePlanData, assessNondiscrimination, testIllustratedPlan };
