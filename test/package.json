@@ -1,0 +1,8 @@
+{
+  "name": "planforge-hce-threshold-tests",
+  "private": true,
+  "description": "Spec tests for 2026 highly compensated employee classification in the advisor panel. They fail until that classification is fixed.",
+  "dependencies": {
+    "jsdom": "26.1.0"
+  }
+}
