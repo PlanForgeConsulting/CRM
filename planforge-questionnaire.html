@@ -1102,17 +1102,17 @@ function submitForm() {
 }
 // === AUTO-DETECT HCE BASED ON SALARY ===
 function autoDetectHCE(input) {
-  const val = parseInt(input.value) || 0;
+  const val = parseFloat(input.value) || 0;
   const row = input.closest('div[style*="display:flex"]');
   if (!row) return;
   const typeSelect = row.querySelector('.emp-type');
   if (!typeSelect) return;
-  // If salary >= $160K, auto-toggle to HCE (unless already set to Family)
-  if (val >= 160000 && typeSelect.value !== 'family') {
+  // §414(q)(1)(B): salary in excess of $160K (2025 and 2026) auto-toggles to HCE (unless already set to Family)
+  if (val > 160000 && typeSelect.value !== 'family') {
     typeSelect.value = 'hce';
     typeSelect.style.borderColor = '#C4952A';
     setTimeout(() => { typeSelect.style.borderColor = '#D1D5DB'; }, 1500);
-  } else if (val > 0 && val < 160000 && typeSelect.value === 'hce') {
+  } else if (val > 0 && val <= 160000 && typeSelect.value === 'hce') {
     typeSelect.value = 'nhce';
   }
 }
