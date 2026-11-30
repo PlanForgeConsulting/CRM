@@ -2769,10 +2769,29 @@ function toggleK1() {
 //  PDF ILLUSTRATION GENERATOR (html2pdf.js)
 // ══════════════════════════════════════════════════════════════
 
+// Reduces a cross-test result to the facts the illustration prints. Callers must
+// pass the result that produced the on-screen badge (currentComputed), never a
+// fresh runCrossTest/independentCompute call or lastCrossTestResult.
+function summarizeCrossTestForIllustration(xt) {
+  if (!xt || !Array.isArray(xt.rateGroupResults) || xt.rateGroupResults.length === 0) {
+    return Object.freeze({ status: 'none', failingGroups: Object.freeze([]) });
+  }
+  const failingGroups = xt.rateGroupResults
+    .filter(rg => rg.passes !== true)
+    .map(rg => String((rg.hce && rg.hce.name) || '').trim() || 'HCE');
+  const passed = xt.allPass === true && failingGroups.length === 0;
+  return Object.freeze({ status: passed ? 'pass' : 'fail', failingGroups: Object.freeze(failingGroups) });
+}
+
+function escapeIllustrationText(s) {
+  return String(s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
 function generateIllustrationPDF() {
   if (!currentComputed) { recalc(); }
   const c = currentComputed;
   if (!c) { alert('Please enter data and recalculate first.'); return; }
+  const xtSummary = summarizeCrossTestForIllustration(c.crossTestResult);
 
   const $ = (n) => {
     const abs = Math.abs(Math.round(n));
@@ -2825,6 +2844,7 @@ function generateIllustrationPDF() {
   const GREEN = '#2E7D32';
   const LGOLD = '#f0e6cc';
   const LGREEN = '#e8f5e9';
+  const RED = '#B22234';
 
   // ── Reusable table row helper ──
   const trow = (label, v1, v2, v3, opts = {}) => {
@@ -2868,6 +2888,34 @@ function generateIllustrationPDF() {
       ${active ? `<div style="font-size:8.5px;color:${GREEN};font-weight:700;margin-top:3px;text-transform:uppercase;letter-spacing:0.5px;">CURRENT</div>` : ''}
     </div>`;
   };
+
+  // ── Compliance statement (driven only by the on-screen cross-test result) ──
+  let complianceHtml;
+  let explainerCompliance;
+  if (xtSummary.status === 'pass') {
+    complianceHtml = `
+      <span style="display:inline-block;width:16px;height:16px;background:${GREEN};color:#fff;border-radius:50%;text-align:center;line-height:16px;font-size:11px;font-weight:700;vertical-align:middle;">&#10003;</span>
+      <strong style="vertical-align:middle;margin-left:4px;"> Both plans pass all IRS nondiscrimination requirements.</strong>`;
+    explainerCompliance = ' — all while passing every nondiscrimination test.';
+  } else if (xtSummary.status === 'fail') {
+    const failingList = xtSummary.failingGroups.length
+      ? `Failing rate groups: ${xtSummary.failingGroups.map(escapeIllustrationText).join(', ')}. `
+      : '';
+    complianceHtml = `
+      <div style="border:1px solid ${RED};background:#fdecea;border-radius:5px;padding:4px 10px;color:${RED};">
+        <span style="display:inline-block;width:16px;height:16px;background:${RED};color:#fff;border-radius:50%;text-align:center;line-height:16px;font-size:11px;font-weight:700;vertical-align:middle;">&#10007;</span>
+        <strong style="vertical-align:middle;margin-left:4px;"> Cross-test FAILED: the Optimized plan as illustrated does not satisfy IRS nondiscrimination requirements.</strong>
+        <div style="font-size:10px;margin-top:2px;color:#333;">${failingList}The design must be revised and retested before adoption.</div>
+      </div>`;
+    explainerCompliance = ', provided the design passes nondiscrimination testing. This design currently fails the cross-test.';
+  } else {
+    complianceHtml = `
+      <div style="border:1px solid ${GOLD};background:#fffdf7;border-radius:5px;padding:4px 10px;color:#333;">
+        <strong>Nondiscrimination testing was not run for this design.</strong>
+        <div style="font-size:10px;margin-top:2px;">Compliance must be confirmed before the plan is adopted.</div>
+      </div>`;
+    explainerCompliance = ', provided the design passes nondiscrimination testing.';
+  }
 
   const html = `
 <div id="pf-illus" style="width:816px;font-family:Georgia,'Times New Roman',serif;color:#333;line-height:1.3;">
@@ -2976,16 +3024,14 @@ function generateIllustrationPDF() {
     </div>
 
     <!-- COMPLIANCE -->
-    <div style="text-align:center;margin:5px 0 4px;font-size:11.5px;">
-      <span style="display:inline-block;width:16px;height:16px;background:${GREEN};color:#fff;border-radius:50%;text-align:center;line-height:16px;font-size:11px;font-weight:700;vertical-align:middle;">&#10003;</span>
-      <strong style="vertical-align:middle;margin-left:4px;"> Both plans pass all IRS nondiscrimination requirements.</strong>
+    <div style="text-align:center;margin:5px 0 4px;font-size:11.5px;">${complianceHtml}
     </div>
 
     <!-- EXPLAINER -->
     <div style="margin:4px 0 0;font-size:9.5px;color:#666;line-height:1.4;">
       <div style="font-weight:700;font-size:10.5px;color:#333;margin-bottom:2px;">What is the "Typical Strategy"?</div>
       <div>Most 401(k) advisors recommend a safe harbor match or flat profit share at the same rate for everyone. It's simple, but it leaves money on the table. PlanForge leverages SECURE 2.0 tax credits, 3-year cliff vesting (creating forfeiture benefits), and voluntary discretionary contributions to dramatically reduce — or even eliminate — your net cost.</div>
-      <div style="margin-top:2px;">The Optimized plan goes further: cross-testing lets the owner receive up to the IRS maximum while employees receive a competitive rate — all while passing every nondiscrimination test.${c.optNhceRate > 3 ? ` <strong>Note:</strong> For contributions above 3% safe harbor, the excess may be subject to a vesting schedule, creating potential forfeiture benefits as employees turn over.` : ''}</div>
+      <div style="margin-top:2px;">The Optimized plan goes further: cross-testing lets the owner receive up to the IRS maximum while employees receive a competitive rate${explainerCompliance}${c.optNhceRate > 3 ? ` <strong>Note:</strong> For contributions above 3% safe harbor, the excess may be subject to a vesting schedule, creating potential forfeiture benefits as employees turn over.` : ''}</div>
     </div>
 
   </div>
