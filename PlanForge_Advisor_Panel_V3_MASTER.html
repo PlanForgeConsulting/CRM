@@ -764,22 +764,21 @@ function buildFullCensus(input) {
     isOwner: true
   }));
 
-  // Get employee census
-  let employees;
-  if (parsedCensusEmployees && parsedCensusEmployees.length > 0) {
-    // Use real census data — reclassify based on current year threshold
-    employees = parsedCensusEmployees.map(e => ({
-      ...e,
-      type: e.pay >= limits.hceThreshold ? 'HCE' : 'NHCE'
-    }));
-  } else {
-    // Generate synthetic census
-    employees = generateSyntheticCensus(
-      input.nhceCount || 0, input.nhceAvgPay || 0, input.nhceAvgAge || 38,
-      input.nhcePayLow || 0, input.nhcePayHigh || 0,
-      input.hceNonOwnerCount || 0, input.hceAvgPay || 0, input.hceAvgAge || 45
-    );
-  }
+  // Get employee census (real census data takes priority over synthetic)
+  const sourceEmployees = (parsedCensusEmployees && parsedCensusEmployees.length > 0)
+    ? parsedCensusEmployees
+    : generateSyntheticCensus(
+        input.nhceCount || 0, input.nhceAvgPay || 0, input.nhceAvgAge || 38,
+        input.nhcePayLow || 0, input.nhcePayHigh || 0,
+        input.hceNonOwnerCount || 0, input.hceAvgPay || 0, input.hceAvgAge || 45
+      );
+
+  // HCE status is statutory (pay vs. this year's threshold), not the bucket a row
+  // was entered or generated in — a pay range can straddle the threshold.
+  const employees = sourceEmployees.map(e => ({
+    ...e,
+    type: e.pay >= limits.hceThreshold ? 'HCE' : 'NHCE'
+  }));
 
   // Apply deferral exclusion to NHCEs
   const nhces = employees.filter(e => e.type === 'NHCE');
