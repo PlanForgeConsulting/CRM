@@ -1,0 +1,12 @@
+{
+  "name": "planforge-crm-illustration-tests",
+  "private": true,
+  "scripts": {
+    "test": "node --test test/illustration-nondiscrimination.test.js"
+  },
+  "devDependencies": {
+    "jsdom": "25.0.1",
+    "pdfjs-dist": "4.10.38",
+    "pdfkit": "0.17.2"
+  }
+}
