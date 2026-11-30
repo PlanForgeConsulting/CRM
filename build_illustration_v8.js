@@ -238,7 +238,7 @@ function computePlanData(input) {
     stdNetCost,
 
     // Optimized
-    optNhceRate, optOwnerAlloc, optOwnerRate, optOwnersRetained, optEmpPS,
+    optNhceRate, optOwnerAlloc, optOwnerRate, optAdditionalAllocs, optOwnersRetained, optEmpPS,
     optTotalPS, optTaxSavings, optSecureCredits: secureCredits, optTotalTaxSavings,
     optNetCost,
 
@@ -261,11 +261,258 @@ function computePlanData(input) {
 
 
 // ═══════════════════════════════════════════════════════════════════
+//  CROSS-TEST — same EBAR / rate-group method as the advisor panel,
+//  applied to the allocations this builder prints
+// ═══════════════════════════════════════════════════════════════════
+
+const XT_INTEREST_RATE = 0.085;
+const XT_NRA = 65;
+const UP1984_MONTHLY_ANNUITY_FACTORS = {
+  65: 7.9486, 66: 7.7637, 67: 7.5772, 68: 7.3889, 69: 7.1978,
+  70: 7.0029, 71: 6.8044, 72: 6.6027, 73: 6.3981, 74: 6.1919,
+  75: 5.9847, 76: 5.7773, 77: 5.5706, 78: 5.3659, 79: 5.1616,
+  80: 4.9587, 81: 4.7580, 82: 4.5606, 83: 4.3664, 84: 4.1748,
+  85: 3.9849, 86: 3.7971, 87: 3.6118, 88: 3.4294, 89: 3.2502,
+  90: 3.0747, 91: 2.9034, 92: 2.7369, 93: 2.5760, 94: 2.4194,
+  95: 2.2673, 96: 2.1202, 97: 1.9785, 98: 1.8429, 99: 1.7121,
+  100: 1.5862,
+};
+const PERMITTED_DISPARITY_ADJ = 0.65;
+
+function computeAdjEAR(allocDollars, comp, age) {
+  if (comp <= 0 || allocDollars <= 0) return 0;
+  const yearsToNRA = Math.max(0, XT_NRA - age);
+  const valAtRet = allocDollars * Math.pow(1 + XT_INTEREST_RATE, yearsToNRA);
+  const factorAge = Math.min(100, Math.max(65, Math.round(age)));
+  const annuityFactor = UP1984_MONTHLY_ANNUITY_FACTORS[factorAge];
+  const ear = (valAtRet / annuityFactor / comp) * 100;
+  return Math.min(2 * ear, ear + PERMITTED_DISPARITY_ADJ);
+}
+
+// Mirrors parseCensusData() in the advisor panel.
+function parseCensusText(raw, hceThreshold, fallbackAge, planYear) {
+  if (!raw || typeof raw !== 'string' || raw.trim().length < 3) return null;
+  const lines = raw.trim().split(/\r?\n/).filter(l => l.trim());
+  if (lines.length === 0) return null;
+
+  let delimiter = '\t';
+  if (lines[0].includes('\t')) delimiter = '\t';
+  else if (lines[0].includes(',')) delimiter = ',';
+  else if (lines[0].includes('|')) delimiter = '|';
+
+  const rows = lines.map(l => l.split(delimiter).map(c => c.trim()));
+  const firstRowIsHeader = rows[0].some(c => /^(name|age|pay|salary|comp|employee|type)/i.test(c));
+  const dataRows = firstRowIsHeader ? rows.slice(1) : rows;
+  if (dataRows.length === 0) return null;
+  const numCols = dataRows[0].length;
+
+  function dobToAge(str) {
+    if (!str || typeof str !== 'string') return null;
+    const s = str.trim();
+    let y, m, d;
+    const iso = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+    if (iso) { y = +iso[1]; m = +iso[2]; d = +iso[3]; }
+    if (!y) {
+      const us = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+      if (us) { m = +us[1]; d = +us[2]; y = +us[3]; }
+    }
+    if (!y) {
+      const short = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2})$/);
+      if (short) { m = +short[1]; d = +short[2]; y = +short[3]; y += y > 50 ? 1900 : 2000; }
+    }
+    if (!y || y < 1920 || y > planYear || m < 1 || m > 12 || d < 1 || d > 31) return null;
+    const age = planYear - y;
+    return (age >= 15 && age <= 100) ? age : null;
+  }
+
+  const employees = [];
+  for (const row of dataRows) {
+    if (row.length === 0 || row.every(c => !c)) continue;
+    let name = '', age = fallbackAge, pay = 0;
+    if (numCols === 1) {
+      pay = parseFloat(row[0].replace(/[$,]/g, '')) || 0;
+    } else if (numCols === 2) {
+      const dobAge = dobToAge(row[0]);
+      const firstNum = parseFloat(row[0].replace(/[$,]/g, ''));
+      if (dobAge) { age = dobAge; pay = parseFloat(row[1].replace(/[$,]/g, '')) || 0; }
+      else if (!isNaN(firstNum) && firstNum < 100) { age = firstNum; pay = parseFloat(row[1].replace(/[$,]/g, '')) || 0; }
+      else if (!isNaN(firstNum) && firstNum >= 100) { pay = firstNum; }
+      else { name = row[0]; pay = parseFloat(row[1].replace(/[$,]/g, '')) || 0; }
+    } else {
+      name = row[0] || '';
+      let foundAge = null;
+      const payValues = [];
+      for (let i = 1; i < row.length; i++) {
+        const cell = row[i].trim();
+        const dobAge = dobToAge(cell);
+        if (dobAge && !foundAge) { foundAge = dobAge; continue; }
+        const n = parseFloat(cell.replace(/[$,]/g, ''));
+        if (!isNaN(n)) payValues.push(n);
+      }
+      if (foundAge) age = foundAge;
+      else {
+        const ageVal = payValues.find(n => n > 15 && n < 100);
+        if (ageVal) { age = ageVal; payValues.splice(payValues.indexOf(ageVal), 1); }
+      }
+      pay = payValues.length > 0 ? Math.max(...payValues.filter(n => n >= 100)) || 0 : 0;
+    }
+    if (pay > 0) employees.push({ name, age, pay, type: pay >= hceThreshold ? 'HCE' : 'NHCE' });
+  }
+  return employees.length > 0 ? employees : null;
+}
+
+// Mirrors generateSyntheticCensus() in the advisor panel.
+function generateSyntheticCensus(nhceCount, avgPay, avgAge, payLow, payHigh, hceNonOwnerCount, hceAvgPay, hceAvgAge) {
+  let seed = (nhceCount * 7919 + Math.round(avgPay) * 31 + Math.round(avgAge) * 127 +
+    (hceNonOwnerCount || 0) * 251 + Math.round(hceAvgPay || 0) * 13 + Math.round(hceAvgAge || 0) * 53) >>> 0;
+  function seededRandom() {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return (seed >>> 0) / 4294967296;
+  }
+  const employees = [];
+  if (nhceCount > 0 && avgPay > 0) {
+    const low = payLow || Math.round(avgPay * 0.6);
+    const high = payHigh || Math.round(avgPay * 1.8);
+    const mid75 = Math.round(low + (high - low) * 0.75);
+    const payBuckets = [low, avgPay, mid75, high];
+    const ageSpread = Math.max(5, Math.round((high - low) / avgPay * 8));
+    const ageBuckets = [
+      Math.max(21, avgAge - ageSpread),
+      avgAge,
+      Math.round(avgAge + ageSpread * 0.3),
+      Math.min(64, avgAge + ageSpread),
+    ];
+    const quartileSize = Math.floor(nhceCount / 4);
+    const remainder = nhceCount - (quartileSize * 4);
+    for (let q = 0; q < 4; q++) {
+      const count = quartileSize + (q < remainder ? 1 : 0);
+      for (let j = 0; j < count; j++) {
+        const payJitter = (seededRandom() - 0.5) * (payBuckets[q] * 0.05);
+        const ageJitter = Math.round((seededRandom() - 0.5) * 3);
+        employees.push({
+          name: `NHCE-Q${q + 1}-${j + 1}`,
+          age: Math.max(21, Math.min(64, ageBuckets[q] + ageJitter)),
+          pay: Math.round(Math.max(15000, payBuckets[q] + payJitter)),
+          type: 'NHCE',
+        });
+      }
+    }
+  }
+  if (hceNonOwnerCount > 0 && hceAvgPay > 0) {
+    for (let i = 0; i < hceNonOwnerCount; i++) {
+      const ageJitter = Math.round((seededRandom() - 0.5) * 4);
+      const payJitter = (seededRandom() - 0.5) * (hceAvgPay * 0.08);
+      employees.push({
+        name: `HCE-${i + 1}`,
+        age: Math.max(25, Math.min(64, (hceAvgAge || 45) + ageJitter)),
+        pay: Math.round(Math.max(hceAvgPay * 0.9, hceAvgPay + payJitter)),
+        type: 'HCE',
+      });
+    }
+  }
+  return employees;
+}
+
+/**
+ * Cross-test the Optimized design exactly as this builder prints it.
+ * The _computed.crossTestPassed flag from an advisor-panel export is never
+ * treated as a pass; it can only downgrade the result to a failure.
+ * Returns a frozen { status: 'pass' | 'fail' | 'none', failingGroups, reason }.
+ */
+function crossTestIllustratedDesign(input, D) {
+  const result = (status, failingGroups, reason) =>
+    Object.freeze({ status, failingGroups: Object.freeze(failingGroups || []), reason: reason || '' });
+
+  if (!(D.ownerComp > 0)) return result('none');
+
+  const year = parseInt(D.year, 10);
+  const limits = D.limits;
+  const fallbackAge = input.nhceAvgAge || 38;
+  let employees = parseCensusText(input.censusText, limits.hceThreshold, fallbackAge, year);
+  if (!employees) {
+    employees = generateSyntheticCensus(
+      D.nhceCount, D.nhceCount > 0 ? D.nhceTotalComp / D.nhceCount : 0, fallbackAge,
+      input.nhcePayLow || 0, input.nhcePayHigh || 0,
+      input.hceNonOwnerCount || 0, input.hceAvgPay || 0, input.hceAvgAge || 45
+    );
+  }
+
+  const excludable = input.excludableNhces || 0;
+  let excludedCount = 0;
+  const eligibleNhces = [];
+  const nonOwnerHces = [];
+  for (const e of employees) {
+    const pay = Math.min(e.pay, limits.compCap401a17);
+    if (e.type === 'HCE') { nonOwnerHces.push({ ...e, pay }); continue; }
+    if (excludedCount < excludable) { excludedCount++; continue; }
+    eligibleNhces.push({ ...e, pay });
+  }
+
+  const nhceRate = D.optNhceRate;
+  const hceRate = (input.hceAllocRate !== null && input.hceAllocRate !== undefined)
+    ? input.hceAllocRate
+    : ((input.planDesignMode || 'maximize') === 'maximize' ? 0 : nhceRate);
+
+  const participant = (p, allocation, isOwner) => ({
+    name: p.name, age: p.age, pay: p.pay, isOwner,
+    type: isOwner ? 'HCE' : p.type,
+    allocRate: p.pay > 0 ? allocation / p.pay * 100 : 0,
+    ebar: computeAdjEAR(allocation, p.pay, p.age),
+  });
+
+  const owners = [
+    participant({ name: D.owner, age: D.ownerAge, pay: D.ownerComp }, D.optOwnerAlloc, true),
+    ...D.additionalOwners.map((ao, i) =>
+      participant({ name: ao.name, age: ao.age, pay: ao.comp }, D.optAdditionalAllocs[i] || 0, true)),
+  ];
+  const nhces = eligibleNhces.map(e => participant(e, Math.round(e.pay * nhceRate / 100), false));
+  const hces = nonOwnerHces.map(e => participant(e, Math.round(e.pay * hceRate / 100), false));
+  const all = [...owners, ...nhces, ...hces];
+  const hceGroup = [...owners, ...hces];
+
+  const totalHCEs = hceGroup.length;
+  const totalNHCEs = nhces.length;
+
+  let abPasses = true;
+  if (totalHCEs > 0 && totalNHCEs > 0) {
+    const avgHce = hceGroup.reduce((s, p) => s + p.allocRate, 0) / totalHCEs;
+    const avgNhce = nhces.reduce((s, p) => s + p.allocRate, 0) / totalNHCEs;
+    abPasses = (avgHce > 0 ? avgNhce / avgHce : 1.0) >= 0.70;
+  }
+
+  const failingGroups = [];
+  for (const hce of hceGroup) {
+    const rateGroup = all.filter(p => p.ebar >= hce.ebar - 0.001);
+    let rpPasses = true;
+    if (totalHCEs > 0 && totalNHCEs > 0) {
+      const hcePct = rateGroup.filter(p => p.type === 'HCE' || p.isOwner).length / totalHCEs * 100;
+      const nhcePct = rateGroup.filter(p => p.type === 'NHCE').length / totalNHCEs * 100;
+      const ratio = hcePct > 0 ? nhcePct / hcePct : (nhcePct > 0 ? Infinity : 1.0);
+      rpPasses = ratio >= 0.70;
+    }
+    if (!(rpPasses || abPasses)) failingGroups.push(String(hce.name || '').trim() || 'HCE');
+  }
+
+  // Gateway minimum: below 5%, NHCEs need at least 1/3 of the highest HCE rate.
+  const maxHceRate = Math.max(0, ...hceGroup.map(p => p.allocRate));
+  const gatewayMet = totalNHCEs === 0 || nhceRate >= 5.0 || nhceRate * 3 >= maxHceRate - 0.001;
+
+  if (failingGroups.length > 0) return result('fail', failingGroups);
+  if (!gatewayMet) return result('fail', [], 'The employee rate does not meet the gateway minimum (one third of the highest owner rate).');
+  if (input._computed && input._computed.crossTestPassed === false) {
+    return result('fail', [], 'The advisor panel reported a cross-test failure for this design.');
+  }
+  return result('pass');
+}
+
+
+// ═══════════════════════════════════════════════════════════════════
 //  PDF GENERATION — exact V7 layout with dynamic data
 // ═══════════════════════════════════════════════════════════════════
 
 function generate(input, outputPath) {
   const D = computePlanData(input);
+  const XT = crossTestIllustratedDesign(input, D);
 
   // Determine output path
   if (!outputPath) {
@@ -327,6 +574,57 @@ function generate(input, outputPath) {
     doc.text(text, x, y, { width: w, align: 'right', lineBreak: false });
   }
 
+
+  // Returns the badge height. Only XT (computed once from the printed figures) decides the wording.
+  function drawComplianceBadge(y) {
+    const circX = M + 16, circY = y + 13;
+    if (XT.status === 'pass') {
+      rr(M, y, CW * 0.60, 26, 4, { fill: C.greenBg });
+      doc.circle(circX, circY, 8).fill(C.green);
+      doc.save();
+      doc.lineWidth(1.8).lineCap('round').lineJoin('round');
+      doc.moveTo(circX - 3.5, circY).lineTo(circX - 0.5, circY + 3).lineTo(circX + 4, circY - 3).stroke(C.white);
+      doc.restore();
+      doc.font('Lato-Bold').fontSize(9.5).fillColor(C.green);
+      doc.text('Both plans pass all IRS nondiscrimination requirements.', M + 30, y + 7, { lineBreak: false });
+      return 26;
+    }
+
+    const failed = XT.status === 'fail';
+    const headline = failed
+      ? 'Cross-test FAILED: the Optimized plan as illustrated does not satisfy IRS nondiscrimination requirements.'
+      : 'Nondiscrimination testing was not run for this design.';
+    const detail = failed
+      ? [
+          XT.failingGroups.length ? `Failing rate groups: ${XT.failingGroups.join(', ')}.` : '',
+          XT.reason,
+          'The design must be revised and retested before adoption.',
+        ].filter(Boolean).join(' ')
+      : 'Compliance must be confirmed before the plan is adopted.';
+    const accent = failed ? C.red : C.gold;
+    const textW = CW - 40;
+
+    doc.font('Lato').fontSize(8);
+    const detailH = doc.heightOfString(detail, { width: textW });
+    const h = Math.max(26, 7 + 12 + detailH + 6);
+    rr(M, y, CW, h, 4, { fill: failed ? '#FDECEA' : C.goldBg, stroke: accent, lineWidth: 0.8 });
+    doc.circle(circX, circY, 8).fill(accent);
+    doc.save();
+    doc.lineWidth(1.8).lineCap('round');
+    if (failed) {
+      doc.moveTo(circX - 3, circY - 3).lineTo(circX + 3, circY + 3).stroke(C.white);
+      doc.moveTo(circX + 3, circY - 3).lineTo(circX - 3, circY + 3).stroke(C.white);
+    } else {
+      doc.moveTo(circX, circY - 4).lineTo(circX, circY + 1).stroke(C.white);
+      doc.circle(circX, circY + 4, 0.9).fill(C.white);
+    }
+    doc.restore();
+    doc.font('Lato-Bold').fontSize(9).fillColor(accent);
+    doc.text(headline, M + 30, y + 7, { width: textW, lineBreak: false });
+    doc.font('Lato').fontSize(8).fillColor(C.darkGray);
+    doc.text(detail, M + 30, y + 19, { width: textW, lineGap: 0 });
+    return h;
+  }
 
   // ═══════════════════════════════════════════════════════════════════
   //  PAGE 1 — THE MONEY PAGE (identical layout to V7)
@@ -491,18 +789,10 @@ function generate(input, outputPath) {
 
     // ── IRS COMPLIANCE BADGE ──
     const compY = bannerY + bannerH + 10;
-    rr(M, compY, CW * 0.60, 26, 4, { fill: C.greenBg });
-    const circX = M + 16, circY = compY + 13;
-    doc.circle(circX, circY, 8).fill(C.green);
-    doc.save();
-    doc.lineWidth(1.8).lineCap('round').lineJoin('round');
-    doc.moveTo(circX - 3.5, circY).lineTo(circX - 0.5, circY + 3).lineTo(circX + 4, circY - 3).stroke(C.white);
-    doc.restore();
-    doc.font('Lato-Bold').fontSize(9.5).fillColor(C.green);
-    doc.text('Both plans pass all IRS nondiscrimination requirements.', M + 30, compY + 7, { lineBreak: false });
+    const compH = drawComplianceBadge(compY);
 
     // ── TYPICAL STRATEGY EXPLAINER ──
-    const noteY = compY + 34;
+    const noteY = compY + compH + 8;
     doc.font('Lato-Semibold').fontSize(8.5).fillColor(C.darkGray);
     doc.text('What is the "Typical Strategy"?', M, noteY, { lineBreak: false });
     doc.font('Lato').fontSize(7.5).fillColor(C.medGray);
