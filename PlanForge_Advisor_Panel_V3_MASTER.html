@@ -517,7 +517,7 @@
       <div class="panel-body" style="display:flex;gap:24px;flex-wrap:wrap;font-size:13px;">
         <div><span style="color:var(--gray)">§415(c) Additions:</span> <strong id="lim415c">$72,000</strong></div>
         <div><span style="color:var(--gray)">§401(a)(17) Comp Cap:</span> <strong id="lim401a17">$360,000</strong></div>
-        <div><span style="color:var(--gray)">HCE Threshold:</span> <strong id="limHCE">$165,000</strong></div>
+        <div><span style="color:var(--gray)">HCE Threshold:</span> <strong id="limHCE">$160,000</strong></div>
         <div><span style="color:var(--gray)">SECURE Phase:</span> <strong id="limSecure">100%</strong></div>
       </div>
     </div>
@@ -581,9 +581,12 @@
 // ── IRS Limits ──
 const IRS_LIMITS = {
   2025: { additions415c: 70000, compCap401a17: 350000, hceThreshold: 160000, ssWageBase: 176100 },
-  2026: { additions415c: 72000, compCap401a17: 360000, hceThreshold: 165000, ssWageBase: 176100 },
+  // 2026 HCE per IRS Notice 2025-67 = 160000 (unchanged from 2025).
+  2026: { additions415c: 72000, compCap401a17: 360000, hceThreshold: 160000, ssWageBase: 176100 },
 };
 function getLimits(y) { return IRS_LIMITS[y] || IRS_LIMITS[2026]; }
+// §414(q)(1)(B): HCE only when compensation is in excess of the threshold.
+function classifyByComp(pay, limits) { return pay > limits.hceThreshold ? 'HCE' : 'NHCE'; }
 
 const CREDIT_PHASE = [1.0, 1.0, 0.75, 0.50, 0.25];
 
@@ -770,7 +773,7 @@ function buildFullCensus(input) {
     // Use real census data — reclassify based on current year threshold
     employees = parsedCensusEmployees.map(e => ({
       ...e,
-      type: e.pay >= limits.hceThreshold ? 'HCE' : 'NHCE'
+      type: classifyByComp(e.pay, limits)
     }));
   } else {
     // Generate synthetic census
@@ -2619,7 +2622,7 @@ function parseCensusData(raw) {
   if (dataRows.length === 0) { detected.style.display = 'none'; return; }
 
   const numCols = dataRows[0].length;
-  const hceThreshold = getLimits(parseInt(val('taxYear') || 2026)).hceThreshold;
+  const limits = getLimits(parseInt(val('taxYear') || 2026));
   // Fall back to form's NHCE avg age when census doesn't include age data
   const fallbackAge = parseInt(val('nhceAvgAge')) || 38;
   const planYear = parseInt(val('taxYear')) || new Date().getFullYear();
@@ -2684,7 +2687,7 @@ function parseCensusData(raw) {
       }
       pay = payValues.length > 0 ? Math.max(...payValues.filter(n => n >= 100)) || 0 : 0;
     }
-    if (pay > 0) employees.push({ name, age, pay, type: pay >= hceThreshold ? 'HCE' : 'NHCE' });
+    if (pay > 0) employees.push({ name, age, pay, type: classifyByComp(pay, limits) });
   }
 
   if (employees.length === 0) {
