@@ -626,6 +626,36 @@ let lastRenderedCensus = null;  // Cache for departure table rendering
 let currentPlanDesign = 'maximize';
 let lastCrossTestResult = null;
 
+// Per-person census objects, cross-test participants and departure rows are built for every
+// employee, so each headcount (and the pasted census) is capped before anything is allocated.
+// Matches the max on the NHCE Count field.
+const MAX_EMPLOYEES = 500;
+
+function employeeCeilingError(input) {
+  const over = (n) => Number(n) > MAX_EMPLOYEES;
+  if (over(input.nhceCount)) return `NHCE count is above the ${MAX_EMPLOYEES}-employee limit.`;
+  if (over(input.hceNonOwnerCount)) return `Non-owner HCE count is above the ${MAX_EMPLOYEES}-employee limit.`;
+  if (over(input.nhceOver100k)) return `NHCEs over $100K is above the ${MAX_EMPLOYEES}-employee limit.`;
+  if (input.additionalOwners && input.additionalOwners.length > MAX_EMPLOYEES) {
+    return `Additional owners are above the ${MAX_EMPLOYEES}-owner limit.`;
+  }
+  return null;
+}
+
+// Counts non-blank lines without splitting the whole text, stopping once the limit is passed.
+function censusLinesExceed(text, limit) {
+  if (typeof text !== 'string') return false;
+  let rows = 0;
+  let start = 0;
+  while (start < text.length) {
+    let end = text.indexOf('\n', start);
+    if (end === -1) end = text.length;
+    if (/\S/.test(text.slice(start, end)) && ++rows > limit) return true;
+    start = end + 1;
+  }
+  return false;
+}
+
 // ══════════════════════════════════════════════════════════════
 //  CROSS-TESTING MATH ENGINE (V3 Core)
 // ══════════════════════════════════════════════════════════════
@@ -673,6 +703,9 @@ function computeEBAR(allocRate, age, comp) {
  * Ages distributed proportionally across the pay range
  */
 function generateSyntheticCensus(nhceCount, avgPay, avgAge, payLow, payHigh, hceNonOwnerCount, hceAvgPay, hceAvgAge) {
+  if (!(nhceCount <= MAX_EMPLOYEES) || !((hceNonOwnerCount || 0) <= MAX_EMPLOYEES)) {
+    throw new RangeError(`Synthetic census is limited to ${MAX_EMPLOYEES} employees per group.`);
+  }
   // Seeded PRNG for deterministic census generation (same inputs → same census)
   let seed = (nhceCount * 7919 + Math.round(avgPay) * 31 + Math.round(avgAge) * 127 +
     (hceNonOwnerCount||0) * 251 + Math.round(hceAvgPay||0) * 13 + Math.round(hceAvgAge||0) * 53) >>> 0;
@@ -742,6 +775,11 @@ function generateSyntheticCensus(nhceCount, avgPay, avgAge, payLow, payHigh, hce
  * Uses parsed census if available, otherwise generates synthetic
  */
 function buildFullCensus(input) {
+  const ceilingError = employeeCeilingError(input);
+  if (ceilingError) throw new RangeError(ceilingError);
+  if (parsedCensusEmployees && parsedCensusEmployees.length > MAX_EMPLOYEES) {
+    throw new RangeError(`Census is limited to ${MAX_EMPLOYEES} employees.`);
+  }
   const limits = getLimits(parseInt(input.year || 2026));
   const excludableNhces = input.excludableNhces || 0;
 
@@ -1027,6 +1065,8 @@ function findMaxHceRate(ownerMaxRate, nhceAllocRate, census, limits, additionalO
 // ══════════════════════════════════════════════════════════════
 
 function independentCompute(input) {
+  const ceilingError = employeeCeilingError(input);
+  if (ceilingError) throw new RangeError(ceilingError);
   const year = parseInt(input.year || new Date().getFullYear());
   const limits = getLimits(year);
   const taxRate = input.taxRate || 0.30;
@@ -1697,8 +1737,27 @@ function getInputFromForm() {
   };
 }
 
+function showCensusError(message) {
+  const detected = document.getElementById('censusDetected');
+  detected.style.display = '';
+  detected.className = 'census-detected manual';
+  detected.textContent = message;
+  delete detected.dataset.ceilingError;
+}
+
 function recalc() {
   const input = getInputFromForm();
+  const ceilingError = employeeCeilingError(input);
+  const detected = document.getElementById('censusDetected');
+  if (ceilingError) {
+    showCensusError(ceilingError + ' Results were not recalculated.');
+    detected.dataset.ceilingError = '1';
+    return;
+  }
+  if (detected.dataset.ceilingError) {
+    delete detected.dataset.ceilingError;
+    detected.style.display = 'none';
+  }
   const c = independentCompute(input);
   currentComputed = c;
 
@@ -2174,6 +2233,18 @@ function doImport() {
     const raw = JSON.parse(document.getElementById('importArea').value);
     const input = raw.contact ? toAdvisorPanelJSON(raw) : raw;
 
+    // Census source: import panel textarea first, then JSON's embedded censusText
+    const importCensusEl = document.getElementById('importCensusArea');
+    const censusText = (importCensusEl && importCensusEl.value.trim())
+      || (typeof input.censusText === 'string' ? input.censusText : '');
+
+    // Reject oversized plans before any form field, owner row or census object is touched.
+    // One extra census line is allowed for a header row.
+    const ceilingError = employeeCeilingError(input)
+      || (censusLinesExceed(censusText, MAX_EMPLOYEES + 1) ? `Census has more than ${MAX_EMPLOYEES} employees.` : null)
+      || (input.departedIndices && input.departedIndices.length > MAX_EMPLOYEES * 2 ? `Departed employee list is longer than the ${MAX_EMPLOYEES}-employee limit allows.` : null);
+    if (ceilingError) { alert('Import rejected: ' + ceilingError); return; }
+
     // ── Step 1: Reset census state ──
     parsedCensusEmployees = null;
     departedEmployeeIndices = new Set();
@@ -2215,17 +2286,16 @@ function doImport() {
     toggleK1();
 
     // ── Step 3: Census overlay (real data takes priority) ──
-    // Census source: import panel textarea first, then JSON's embedded censusText
-    const importCensusEl = document.getElementById('importCensusArea');
-    const censusText = (importCensusEl && importCensusEl.value.trim()) || (input.censusText || '');
-
     if (censusText.length > 2) {
       // Inject census into the main census paste box and parse it
       // parseCensusData() overrides: nhceCount, avgPay, avgAge, payLow, payHigh,
       // hceNonOwnerCount, hceAvgPay, hceAvgAge, nhceOver100k — wherever real data exists.
       // If census lacks DOBs/ages, it falls back to the questionnaire's nhceAvgAge already in the form.
       document.getElementById('censusPaste').value = censusText;
-      parseCensusData(censusText);
+      if (parseCensusData(censusText) === false) {
+        alert(`Import rejected: Census has more than ${MAX_EMPLOYEES} employees.`);
+        return;
+      }
 
       // Handle departed employee indices from JSON
       if (input.departedIndices && input.departedIndices.length > 0) {
@@ -2603,7 +2673,14 @@ function parseCensusData(raw) {
   const detected = document.getElementById('censusDetected');
   departedEmployeeIndices = new Set(); // Clear departures when census changes
   lastRenderedCensus = null;
-  if (!raw || raw.trim().length < 3) { detected.style.display = 'none'; parsedCensusEmployees = null; return; }
+  if (typeof raw !== 'string' || raw.trim().length < 3) { detected.style.display = 'none'; parsedCensusEmployees = null; return; }
+
+  const tooLarge = () => {
+    parsedCensusEmployees = null;
+    showCensusError(`Census has more than ${MAX_EMPLOYEES} employees. Paste at most ${MAX_EMPLOYEES} rows; results were not recalculated.`);
+    return false;
+  };
+  if (censusLinesExceed(raw, MAX_EMPLOYEES + 1)) return tooLarge();
 
   const lines = raw.trim().split(/\r?\n/).filter(l => l.trim());
   if (lines.length === 0) { detected.style.display = 'none'; return; }
@@ -2617,6 +2694,7 @@ function parseCensusData(raw) {
   const firstRowIsHeader = rows[0].some(c => /^(name|age|pay|salary|comp|employee|type)/i.test(c));
   const dataRows = firstRowIsHeader ? rows.slice(1) : rows;
   if (dataRows.length === 0) { detected.style.display = 'none'; return; }
+  if (dataRows.length > MAX_EMPLOYEES) return tooLarge();
 
   const numCols = dataRows[0].length;
   const hceThreshold = getLimits(parseInt(val('taxYear') || 2026)).hceThreshold;
